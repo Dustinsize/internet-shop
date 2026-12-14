@@ -1,0 +1,22 @@
+<clickhouse>
+    <!-- Часовой пояс сервера = часовой пояс магазина (переменная TZ из .env).
+         Влияет на toDate()/toYYYYMMDD() и на то, как DateTime показывается в Superset и Jupyter. -->
+    <timezone from_env="TZ"/>
+
+    <!-- Логи только в stdout контейнера: смотреть через `docker compose logs clickhouse` -->
+    <logger>
+        <level>information</level>
+        <console>1</console>
+        <log remove="remove"/>
+        <errorlog remove="remove"/>
+    </logger>
+
+    <!-- Учебному стенду не нужны тяжёлые системные журналы: экономим диск и память -->
+    <trace_log remove="remove"/>
+    <text_log remove="remove"/>
+    <metric_log remove="remove"/>
+    <asynchronous_metric_log remove="remove"/>
+    <latency_log remove="remove"/>
+    <processors_profile_log remove="remove"/>
+    <query_metric_log remove="remove"/>
+</clickhouse>
