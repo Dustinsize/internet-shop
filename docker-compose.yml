@@ -1,0 +1,197 @@
+# Вся система поднимается одной командой:  docker compose up -d   (или docker compose up)
+# Порядок старта: ClickHouse (healthy, схема создана) → генератор;
+#                 Postgres + Redis → superset-init (миграции, админ) → Superset → superset-bootstrap (дашборд).
+name: shop-analytics
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-clickhouse-ro: &clickhouse-ro
+  CLICKHOUSE_HOST: clickhouse
+  CLICKHOUSE_PORT: "8123"
+  CLICKHOUSE_DB: ${CLICKHOUSE_DB:-shop}
+  CLICKHOUSE_RO_USER: ${CLICKHOUSE_RO_USER:?задайте CLICKHOUSE_RO_USER в .env}
+  CLICKHOUSE_RO_PASSWORD: ${CLICKHOUSE_RO_PASSWORD:?задайте CLICKHOUSE_RO_PASSWORD в .env}
+
+x-superset-env: &superset-env
+  <<: *clickhouse-ro
+  TZ: ${TZ:-Asia/Vladivostok}
+  SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?задайте SUPERSET_SECRET_KEY в .env}
+  SUPERSET_DB_HOST: superset-db
+  SUPERSET_DB_PORT: "5432"
+  SUPERSET_DB_NAME: ${SUPERSET_DB_NAME:-superset}
+  SUPERSET_DB_USER: ${SUPERSET_DB_USER:-superset}
+  SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD:?задайте SUPERSET_DB_PASSWORD в .env}
+  REDIS_HOST: superset-redis
+  REDIS_PORT: "6379"
+  SUPERSET_ADMIN_USER: ${SUPERSET_ADMIN_USER:-admin}
+  SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?задайте SUPERSET_ADMIN_PASSWORD в .env}
+  SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL:-admin@example.com}
+  SUPERSET_URL: http://superset:8088
+  SUPERSET_DASHBOARD_REFRESH_SEC: ${SUPERSET_DASHBOARD_REFRESH_SEC:-30}
+
+services:
+  # ------------------------------------------------------------------ ClickHouse
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8
+    environment:
+      TZ: ${TZ:-Asia/Vladivostok}
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-shop}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:?задайте CLICKHOUSE_USER в .env}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?задайте CLICKHOUSE_PASSWORD в .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      CLICKHOUSE_RO_USER: ${CLICKHOUSE_RO_USER}
+      CLICKHOUSE_RO_PASSWORD: ${CLICKHOUSE_RO_PASSWORD}
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/initdb:/docker-entrypoint-initdb.d:ro
+      - ./clickhouse/config.d/custom.xml:/etc/clickhouse-server/config.d/zz-custom.xml:ro
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      # healthy = сервер отвечает И init-скрипты отработали до конца (последний объект схемы существует)
+      test: ["CMD-SHELL", "clickhouse client --user \"$$CLICKHOUSE_USER\" --password \"$$CLICKHOUSE_PASSWORD\" --query 'EXISTS TABLE shop.v_anomalies' | grep -q 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    mem_limit: 3g
+    restart: unless-stopped
+    logging: *logging
+
+  # ------------------------------------------------------------------ Генератор данных
+  generator:
+    build: ./generator
+    environment:
+      TZ: ${TZ:-Asia/Vladivostok}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-shop}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      GEN_SEED: ${GEN_SEED:-42}
+      GEN_BATCH_INTERVAL_SEC: ${GEN_BATCH_INTERVAL_SEC:-2}
+      GEN_ORDERS_PER_MINUTE: ${GEN_ORDERS_PER_MINUTE:-60}
+      GEN_NEW_CLIENTS_PER_MINUTE: ${GEN_NEW_CLIENTS_PER_MINUTE:-0.6}
+      GEN_TREND_PCT_PER_WEEK: ${GEN_TREND_PCT_PER_WEEK:-3}
+      GEN_TREND_EPOCH: ${GEN_TREND_EPOCH:-2026-11-01}
+      GEN_BACKFILL_DAYS: ${GEN_BACKFILL_DAYS:-30}
+      GEN_PRODUCTS: ${GEN_PRODUCTS:-500}
+      GEN_INITIAL_CLIENTS: ${GEN_INITIAL_CLIENTS:-20000}
+      GEN_ANOMALY_RATE: ${GEN_ANOMALY_RATE:-1}
+      GEN_LOG_LEVEL: ${GEN_LOG_LEVEL:-INFO}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    stop_grace_period: 30s
+    mem_limit: 768m
+    restart: unless-stopped
+    logging: *logging
+
+  # ------------------------------------------------------------------ Superset: метаданные и кэш
+  superset-db:
+    image: postgres:17-alpine
+    environment:
+      TZ: ${TZ:-Asia/Vladivostok}
+      POSTGRES_DB: ${SUPERSET_DB_NAME:-superset}
+      POSTGRES_USER: ${SUPERSET_DB_USER:-superset}
+      POSTGRES_PASSWORD: ${SUPERSET_DB_PASSWORD}
+    volumes:
+      - superset_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 512m
+    restart: unless-stopped
+    logging: *logging
+
+  superset-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "200mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 256m
+    restart: unless-stopped
+    logging: *logging
+
+  # ------------------------------------------------------------------ Superset
+  # Одноразовый контейнер: миграции метабазы, администратор, роли. Повторный запуск безопасен.
+  superset-init:
+    build: ./superset
+    command: ["/app/bootstrap/superset-init.sh"]
+    environment: *superset-env
+    healthcheck:
+      disable: true
+    depends_on:
+      superset-db:
+        condition: service_healthy
+      superset-redis:
+        condition: service_healthy
+    restart: "no"
+    logging: *logging
+
+  superset:
+    build: ./superset
+    environment: *superset-env
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:${SUPERSET_PORT:-8088}:8088"
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8088/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+    mem_limit: 2g
+    restart: unless-stopped
+    logging: *logging
+
+  # Одноразовый контейнер: подключение к ClickHouse, датасеты, графики и дашборд через REST API.
+  # Идемпотентен: существующие объекты обновляет, а не дублирует.
+  superset-bootstrap:
+    build: ./superset
+    command: ["/app/.venv/bin/python", "/app/bootstrap/bootstrap_dashboard.py"]
+    environment: *superset-env
+    healthcheck:
+      disable: true
+    depends_on:
+      superset:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    restart: "no"
+    logging: *logging
+
+  # ------------------------------------------------------------------ Jupyter
+  jupyter:
+    build: ./jupyter
+    environment:
+      <<: *clickhouse-ro
+      TZ: ${TZ:-Asia/Vladivostok}
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:?задайте JUPYTER_TOKEN в .env}
+    volumes:
+      - ./notebooks:/home/jovyan/work
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:${JUPYTER_PORT:-8888}:8888"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    mem_limit: 1536m
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  clickhouse_data:
+  superset_db_data:
